@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log"
@@ -58,6 +59,16 @@ const (
 	// instead of holding a stream slot forever on a trickling origin.
 	videoWriteTimeout      = 60 * time.Second
 	videoOriginIdleTimeout = 60 * time.Second
+
+	// maxConnsPerHost caps connections to one origin host. The idle pool is
+	// the same size: a smaller one closes the surplus after every burst, and
+	// each closed connection costs a new TCP and TLS handshake later.
+	maxConnsPerHost = 64
+
+	// resolvedHostTTL is how long a passed pre-flight DNS check is reused, and
+	// maxResolvedHosts bounds the table, since callers choose the hostnames.
+	resolvedHostTTL  = 30 * time.Second
+	maxResolvedHosts = 10_000
 )
 
 var inFlight = make(chan struct{}, maxInFlight)
@@ -146,6 +157,36 @@ func ssrfControl(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
+// hostCache remembers hostnames that recently passed the DNS part of
+// isBlockedHost, so a warm origin connection is not held up by a lookup on
+// every request. Only passes are stored: a blocked or unresolvable host is
+// looked up again each time. A stale pass cannot open a hole, because
+// ssrfControl still checks the resolved IP of every new connection.
+type hostCache struct {
+	mu      sync.Mutex
+	expires map[string]time.Time
+}
+
+var resolvedHosts = &hostCache{expires: make(map[string]time.Time)}
+
+func (c *hostCache) fresh(host string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return time.Now().Before(c.expires[host])
+}
+
+func (c *hostCache) add(host string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.expires) >= maxResolvedHosts {
+		clear(c.expires) // costs one extra lookup per live host
+	}
+	c.expires[host] = time.Now().Add(resolvedHostTTL)
+}
+
+// lookupIPAddr is a variable so tests can count and fake lookups.
+var lookupIPAddr = net.DefaultResolver.LookupIPAddr
+
 // isBlockedHost is a pre-flight check so that obviously-local targets get a
 // 403 instead of a 502. It is not the security boundary — ssrfControl is.
 // Blocks bare hostnames that are clearly local (e.g. "localhost") and hosts
@@ -171,8 +212,12 @@ func isBlockedHost(host string) (bool, string) {
 		return false, ""
 	}
 
+	if resolvedHosts.fresh(lower) {
+		return false, ""
+	}
+
 	// Resolve DNS and check every returned address.
-	ips, err := net.DefaultResolver.LookupIPAddr(context.Background(), h)
+	ips, err := lookupIPAddr(context.Background(), h)
 	if err != nil {
 		// Resolution failure — could be a transient issue or a trick.
 		// Block to be safe rather than leak internal DNS info.
@@ -183,6 +228,7 @@ func isBlockedHost(host string) (bool, string) {
 			return true, "hostname resolves to a private/loopback IP"
 		}
 	}
+	resolvedHosts.add(lower)
 	return false, ""
 }
 
@@ -316,12 +362,17 @@ var originClient = &http.Client{
 			Timeout: 10 * time.Second,
 			Control: ssrfControl,
 		}).DialContext,
+		// Resume TLS sessions, so a reconnect skips the certificate exchange.
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12, // Go's client default
+			ClientSessionCache: tls.NewLRUClientSessionCache(256),
+		},
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,
 		IdleConnTimeout:       60 * time.Second,
-		MaxConnsPerHost:       64,
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   16,
+		MaxConnsPerHost:       maxConnsPerHost,
+		MaxIdleConns:          maxInFlight + maxVideoInFlight,
+		MaxIdleConnsPerHost:   maxConnsPerHost,
 	},
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		// Limit to 5 redirects (Go default is 10).

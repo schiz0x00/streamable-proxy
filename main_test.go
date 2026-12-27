@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -8,6 +10,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -408,6 +412,80 @@ func TestSSRFBlocking(t *testing.T) {
 		if w.Code != 403 {
 			t.Errorf("%s: expected 403, got %d", tt.label, w.Code)
 		}
+	}
+}
+
+// A passed DNS check is reused until it expires; failures never are.
+func TestResolvedHostCache(t *testing.T) {
+	oldLookup, oldCache := lookupIPAddr, resolvedHosts
+	resolvedHosts = &hostCache{expires: make(map[string]time.Time)}
+	t.Cleanup(func() { lookupIPAddr, resolvedHosts = oldLookup, oldCache })
+
+	lookups := 0
+	answer := func(ip string, err error) {
+		lookupIPAddr = func(context.Context, string) ([]net.IPAddr, error) {
+			lookups++
+			return []net.IPAddr{{IP: net.ParseIP(ip)}}, err
+		}
+	}
+	check := func(label, host string, wantBlocked bool, wantLookups int) {
+		t.Helper()
+		lookups = 0
+		if blocked, _ := isBlockedHost(host); blocked != wantBlocked || lookups != wantLookups {
+			t.Errorf("%s: blocked=%v lookups=%d, want %v and %d", label, blocked, lookups, wantBlocked, wantLookups)
+		}
+	}
+
+	answer("", errors.New("no such host"))
+	check("unresolvable", "cdn.example", true, 1)
+	answer("10.0.0.1", nil)
+	check("private", "cdn.example", true, 1)
+	answer("93.184.216.34", nil)
+	check("failures were not cached", "cdn.example", false, 1)
+	check("pass is cached, ignoring case and port", "CDN.example:443", false, 0)
+
+	answer("10.0.0.1", nil)
+	resolvedHosts.expires["cdn.example"] = time.Now().Add(-time.Second)
+	check("expired pass is looked up again", "cdn.example", true, 1)
+
+	for i := range maxResolvedHosts {
+		resolvedHosts.expires[strconv.Itoa(i)] = time.Now()
+	}
+	resolvedHosts.add("new.example")
+	if n := len(resolvedHosts.expires); n > maxResolvedHosts {
+		t.Errorf("cache grew to %d entries, cap is %d", n, maxResolvedHosts)
+	}
+}
+
+// A second full burst must run on the connections the first one opened.
+func TestOriginConnectionsReusedAcrossBursts(t *testing.T) {
+	var conns atomic.Int64
+	var arrived sync.WaitGroup
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrived.Done()
+		arrived.Wait() // hold every request until all are in flight
+		w.Header().Set("Content-Type", "image/png")
+		w.Write([]byte("x"))
+	}))
+	origin.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	origin.Start()
+	defer origin.Close()
+
+	for range 2 {
+		arrived.Add(maxConnsPerHost)
+		var burst sync.WaitGroup
+		for range maxConnsPerHost {
+			burst.Go(func() { doReq(t, "/image?url="+url.QueryEscape(origin.URL+"/a.png")) })
+		}
+		burst.Wait()
+		time.Sleep(50 * time.Millisecond) // let the connections return to the pool
+	}
+	if n := conns.Load(); n != maxConnsPerHost {
+		t.Errorf("two bursts of %d opened %d connections, want them reused", maxConnsPerHost, n)
 	}
 }
 
