@@ -795,6 +795,40 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 	}
 }
 
+// An incomplete body must not reach the client as a complete response.
+func TestIncompleteBodyAbortsResponse(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write([]byte("0123456789"))
+		w.(http.Flusher).Flush() // no Content-Length
+		switch r.URL.Path {
+		case "/over":
+			w.Write([]byte("x"))
+		case "/drop":
+			panic(http.ErrAbortHandler)
+		}
+	}))
+	defer origin.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveProxy(w, r, mediaKind{
+			name: "image", defaultContentType: defaultContentType, contentTypePrefix: "image/",
+			maxBytes: 10, semaphore: inFlight, client: originClient,
+		})
+	}))
+	defer proxy.Close()
+
+	for path, wantErr := range map[string]bool{"/exact": false, "/over": true, "/drop": true} {
+		resp, err := http.Get(proxy.URL + "/?url=" + url.QueryEscape(origin.URL+path))
+		if err == nil {
+			_, err = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+		if (err != nil) != wantErr {
+			t.Errorf("%s: err = %v, want error: %v", path, err, wantErr)
+		}
+	}
+}
+
 func TestInvalidOriginStatus(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
