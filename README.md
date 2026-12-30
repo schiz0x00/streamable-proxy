@@ -47,7 +47,7 @@ Pin a version tag in production; `latest` follows `main`. Pull requests build th
 ## Behavior
 
 - Streams the origin response directly; never buffers the full file.
-- Responses capped at 50 MB (images) / 2 GiB streamed (video).
+- Responses capped at 50 MB (images) / 2 GiB streamed (video). A response that hits the cap or loses its origin partway is aborted, so a partial file never looks complete.
 - Only `http`/`https` URLs accepted.
 - Origin status code is passed through; origin timeout → 504, other origin failures → 502.
 - CORS: `Access-Control-Allow-Origin: *` on all responses.

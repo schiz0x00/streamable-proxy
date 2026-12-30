@@ -850,11 +850,26 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 	}
 
 	written, err := io.Copy(copyDst, io.LimitReader(body, kind.maxBytes))
+	if err == nil && written == kind.maxBytes {
+		// At the cap: a body without a Content-Length may have more to come.
+		n, readErr := io.ReadFull(body, make([]byte, 1))
+		if n > 0 {
+			err = errors.New("origin response exceeds the size cap")
+		} else if !errors.Is(readErr, io.EOF) {
+			err = readErr
+		}
+	}
 	if err != nil {
 		log.Printf("Error streaming response body: %s", strconv.Quote(redactErr(err)))
 	}
 	// #nosec G706 -- redactURL strips control characters and the query string.
 	log.Printf("%s status=%d bytes=%d duration=%s", redactURL(imageURL), resp.StatusCode, written, time.Since(start))
+	if err != nil {
+		// Returning normally would end a chunked response cleanly, and the client
+		// would take the partial file for a complete one. This drops the
+		// connection instead; net/http does not log this panic value.
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // safeContentType returns the origin's Content-Type if it is one valid type in
