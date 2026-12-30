@@ -739,3 +739,41 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 		t.Errorf("want two redacted failures, got:\n%s", got)
 	}
 }
+
+func TestInvalidOriginStatus(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		c.Read(make([]byte, 4096))
+		io.WriteString(c, "HTTP/1.1 099 X\r\nContent-Length: 0\r\n\r\n")
+	}()
+	if w := doReq(t, "/image?url="+url.QueryEscape("http://"+l.Addr().String())); w.Code != http.StatusBadGateway {
+		t.Errorf("got %d, want 502", w.Code)
+	}
+}
+
+func TestSafeContentType(t *testing.T) {
+	video := mediaKind{defaultContentType: defaultVideoContentType, contentTypePrefix: "video/"}
+	image := mediaKind{defaultContentType: defaultContentType, contentTypePrefix: "image/"}
+	for _, tt := range []struct {
+		kind     mediaKind
+		in, want string
+	}{
+		{image, "image/png, text/html", defaultContentType},
+		{image, "image/png; a=b, text/html", "image/png"},
+		{image, "image/svg+xml; charset=utf-8", "image/svg+xml; charset=utf-8"},
+		{video, `video/mp4; codecs="avc1.4d, mp4a.40"`, `video/mp4; codecs="avc1.4d, mp4a.40"`},
+	} {
+		if got := safeContentType(tt.in, tt.kind); got != tt.want {
+			t.Errorf("safeContentType(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
