@@ -349,13 +349,19 @@ func TestIsPrivateIP(t *testing.T) {
 		"2002:7f00:0001::",               // 6to4 wrapping 127.0.0.1
 		"2001:0:5d58:d802:0:0:f5ff:fffe", // Teredo, public server, 10.0.0.1 client
 		"::ffff:169.254.169.254",         // v4-mapped metadata
+		"64:ff9b::7f00:1",                // NAT64 wrapping 127.0.0.1
+		"64:ff9b::a9fe:a9fe",             // NAT64 wrapping the metadata address
+		"64:ff9b:1::5db8:d822",           // local-use NAT64 prefix
+		"::7f00:1", "fec0::1",            // IPv4-compatible, site-local
+		"168.63.129.16", // Azure platform endpoint
 	}
 	for _, s := range blocked {
 		if !isPrivateIP(net.ParseIP(s)) {
 			t.Errorf("%s: expected blocked", s)
 		}
 	}
-	allowed := []string{"93.184.216.34", "1.1.1.1", "172.32.0.1", "192.169.0.1", "2606:4700::1111"}
+	allowed := []string{"93.184.216.34", "1.1.1.1", "172.32.0.1", "192.169.0.1", "2606:4700::1111",
+		"64:ff9b::5db8:d822", "168.63.129.17"} // NAT64 wrapping a public address
 	for _, s := range allowed {
 		if isPrivateIP(net.ParseIP(s)) {
 			t.Errorf("%s: expected allowed", s)
