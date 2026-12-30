@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -762,17 +763,15 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 	}
 	defer resp.Body.Close()
 
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = kind.defaultContentType
+	// net/http accepts any three digits from an origin, but WriteHeader panics
+	// below 100, and 1xx is not a final response.
+	if resp.StatusCode < http.StatusOK {
+		log.Println("Origin sent an invalid final status")
+		http.Error(w, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
+		return
 	}
-	// Only allow the endpoint's own media family (image/* or video/*) to
-	// prevent content-type confusion. The comparison is case-insensitive
-	// because MIME types are.
-	if !hasContentTypePrefix(contentType, kind.contentTypePrefix) {
-		contentType = kind.defaultContentType
-	}
-	w.Header().Set("Content-Type", contentType)
+
+	w.Header().Set("Content-Type", safeContentType(resp.Header.Get("Content-Type"), kind))
 
 	// Only forward Content-Length when it agrees with what we are willing to
 	// stream. Forwarding a larger value promised the client bytes that
@@ -844,10 +843,19 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 	log.Printf("%s status=%d bytes=%d duration=%s", redactURL(imageURL), resp.StatusCode, written, time.Since(start))
 }
 
-// hasContentTypePrefix reports whether ct starts with prefix,
-// case-insensitively (MIME types are case-insensitive).
-func hasContentTypePrefix(ct, prefix string) bool {
-	return len(ct) >= len(prefix) && strings.EqualFold(ct[:len(prefix)], prefix)
+// safeContentType returns the origin's Content-Type if it is one valid type in
+// the endpoint's own family (image/* or video/*), and the default otherwise.
+// Checking only the prefix is not enough: browsers can read
+// "image/png, text/html" as text/html.
+func safeContentType(ct string, kind mediaKind) string {
+	mt, _, err := mime.ParseMediaType(ct) // mt is lowercased, "" if invalid
+	if !strings.HasPrefix(mt, kind.contentTypePrefix) {
+		return kind.defaultContentType
+	}
+	if err != nil { // valid type, malformed parameters
+		return mt
+	}
+	return ct
 }
 
 // parseRangeHeader validates a client Range header and returns its canonical
