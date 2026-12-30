@@ -232,6 +232,19 @@ func isBlockedHost(host string) (bool, string) {
 	return false, ""
 }
 
+// azureWireServer is Azure's platform endpoint. The address is public, but
+// inside Azure it serves VM configuration, like the metadata service.
+var azureWireServer = net.IPv4(168, 63, 129, 16)
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func isPrivateIP(ip net.IP) bool {
 	// Catch-all for everything that is not routable public unicast: loopback,
 	// unspecified, all multicast (224.0.0.0/4, ff00::/8), link-local, the
@@ -258,6 +271,8 @@ func isPrivateIP(ip net.IP) bool {
 			return true
 		case ip4[0] >= 240: // 240.0.0.0/4 reserved
 			return true
+		case ip4.Equal(azureWireServer):
+			return true
 		}
 		return false
 	}
@@ -265,6 +280,23 @@ func isPrivateIP(ip net.IP) bool {
 	// IPv6 unique-local (fc00::/7)
 	if ip[0]&0xfe == 0xfc {
 		return true
+	}
+	// Deprecated site-local (fec0::/10)
+	if ip[0] == 0xfe && ip[1]&0xc0 == 0xc0 {
+		return true
+	}
+	// IPv4-compatible (::/96), deprecated and never a public address.
+	if allZero(ip[:12]) {
+		return true
+	}
+	// NAT64. The well-known prefix (64:ff9b::/96) embeds the IPv4 address in the
+	// last four bytes; IPv6-only networks reach public IPv4 this way, so judge
+	// the embedded address. 64:ff9b:1::/48 is for local use only.
+	if ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b {
+		if allZero(ip[4:12]) {
+			return isPrivateIP(net.IPv4(ip[12], ip[13], ip[14], ip[15]))
+		}
+		return ip[4] == 0x00 && ip[5] == 0x01
 	}
 	// 6to4 (2002::/16) embeds the IPv4 address in bytes 2-5.
 	if ip[0] == 0x20 && ip[1] == 0x02 {
