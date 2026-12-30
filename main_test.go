@@ -795,6 +795,32 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 	}
 }
 
+func TestClientIPNormalization(t *testing.T) {
+	r := httptest.NewRequest("GET", "/image", nil)
+	r.RemoteAddr = "[2001:db8:1:2:aaaa::1]:1234"
+	if got := clientIP(r); got != "2001:db8:1:2::/64" {
+		t.Errorf("IPv6 key = %q, want its /64", got)
+	}
+	trustedProxyHops = 1
+	t.Cleanup(func() { trustedProxyHops = 0 })
+	r.Header.Add("X-Forwarded-For", "6.6.6.6") // forged by the client
+	r.Header.Add("X-Forwarded-For", "198.51.100.7:5555")
+	if got := clientIP(r); got != "198.51.100.7" {
+		t.Errorf("key = %q, want the entry on the proxy's own line", got)
+	}
+}
+
+func TestRateLimiterRecoversFromFullTable(t *testing.T) {
+	rl := newRateLimiter(20, 40)
+	for i := range maxTrackedClients {
+		rl.clients[strconv.Itoa(i)] = &clientBucket{last: time.Now().Add(-3 * time.Second)}
+	}
+	rl.lastPrune = time.Now().Add(-2 * time.Second)
+	if !rl.Allow("new-client") {
+		t.Error("new client refused although every bucket had refilled")
+	}
+}
+
 // An incomplete body must not reach the client as a complete response.
 func TestIncompleteBodyAbortsResponse(t *testing.T) {
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
