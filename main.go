@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -34,9 +35,9 @@ const (
 	// distributed caller could otherwise open unlimited upstream connections.
 	maxInFlight = 256
 
-	// maxTrackedClients bounds the rate-limiter table. Entries expire after two
-	// minutes, so without a cap a flood of unique source addresses inside that
-	// window grows the map without limit.
+	// maxTrackedClients bounds the rate-limiter table. Entries are only pruned
+	// periodically, so without a cap a flood of unique source addresses grows
+	// the map without limit.
 	maxTrackedClients = 100_000
 
 	defaultVideoContentType = "video/mp4"
@@ -493,10 +494,14 @@ func (rl *rateLimiter) Allow(ip string) bool {
 
 	now := time.Now()
 
-	// Prune stale entries every minute.
-	if now.Sub(rl.lastPrune) > time.Minute {
+	// Prune every minute, or every second while the table is full. A bucket idle
+	// long enough to refill is identical to a new one, so dropping it loses
+	// nothing, and a flood of addresses cannot lock new clients out for long.
+	sincePrune := now.Sub(rl.lastPrune)
+	if sincePrune > time.Minute || (len(rl.clients) >= maxTrackedClients && sincePrune > time.Second) {
+		refill := time.Duration(float64(rl.burst) / float64(rl.rate) * float64(time.Second))
 		for k, b := range rl.clients {
-			if now.Sub(b.last) > 2*time.Minute {
+			if now.Sub(b.last) > refill {
 				delete(rl.clients, k)
 			}
 		}
@@ -540,28 +545,41 @@ var trustedProxyHops = func() int {
 	return n
 }()
 
-// clientIP returns the address to key rate limiting on. Behind a proxy,
-// RemoteAddr is the proxy for every request, which would collapse all traffic
-// into one bucket.
+// clientIP returns the key for per-client limits. Behind a proxy, RemoteAddr is
+// the proxy for every request, which would collapse all traffic into one bucket.
 func clientIP(r *http.Request) string {
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		ip = r.RemoteAddr
-	}
-	if trustedProxyHops == 0 {
-		return ip
-	}
-	// Each proxy appends the address it saw, so the rightmost entries are the
-	// trustworthy ones. Counting that many in from the right lands on the
-	// furthest hop we can still believe; anything the client forged sits to
-	// the left of it and is ignored.
-	xff := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
-	if i := len(xff) - trustedProxyHops; i >= 0 && i < len(xff) {
-		if v := strings.TrimSpace(xff[i]); v != "" {
-			return v
+	if trustedProxyHops > 0 {
+		// Each proxy appends the address it saw, so the rightmost entries are the
+		// trustworthy ones. Counting that many in from the right lands on the
+		// furthest hop we can still believe; anything the client forged sits to
+		// the left of it and is ignored. Some proxies append a second header line
+		// instead of extending the first, so every line has to be read.
+		xff := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+		if i := len(xff) - trustedProxyHops; i >= 0 {
+			if key, ok := clientKey(xff[i]); ok {
+				return key
+			}
 		}
 	}
-	return ip
+	if key, ok := clientKey(r.RemoteAddr); ok {
+		return key
+	}
+	return r.RemoteAddr
+}
+
+// clientKey normalizes an address, with or without a port. IPv6 is keyed on its
+// /64: that is the smallest block a client is normally given, so keying on the
+// full address would hand each client an endless supply of fresh buckets.
+func clientKey(addr string) (string, bool) {
+	ip, err := netip.ParseAddr(hostOnly(strings.TrimSpace(addr)))
+	if err != nil {
+		return "", false
+	}
+	ip = ip.Unmap().WithZone("")
+	if ip.Is4() {
+		return ip.String(), true
+	}
+	return netip.PrefixFrom(ip, 64).Masked().String(), true
 }
 
 // rateLimitMiddleware wraps a handler with per-IP rate limiting.
