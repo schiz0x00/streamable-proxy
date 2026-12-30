@@ -803,6 +803,37 @@ func TestVideoOriginMustMakeProgress(t *testing.T) {
 	}
 }
 
+func TestPerClientLimit(t *testing.T) {
+	release := make(chan struct{})
+	var running atomic.Int64
+	h := perClientLimit(2, func(http.ResponseWriter, *http.Request) {
+		running.Add(1)
+		<-release
+	})
+	serve := func(addr string) int {
+		r := httptest.NewRequest("GET", "/image", nil)
+		r.RemoteAddr = addr
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() { serve("203.0.113.1:1") })
+	}
+	waitFor(t, "both requests to start", func() bool { return running.Load() == 2 })
+	if code := serve("203.0.113.1:2"); code != http.StatusTooManyRequests {
+		t.Errorf("third concurrent request: got %d, want 429", code)
+	}
+	wg.Go(func() { serve("203.0.113.2:1") })
+	waitFor(t, "another client to be served", func() bool { return running.Load() == 3 })
+	close(release)
+	wg.Wait()
+	if code := serve("203.0.113.1:3"); code != http.StatusOK {
+		t.Errorf("after slots were released: got %d, want 200", code)
+	}
+}
+
 func TestVideoDoesNotStarveImagesOnSameHost(t *testing.T) {
 	origin := stallingOrigin(t, "video/mp4")
 	ctx, cancel := context.WithCancel(t.Context())
