@@ -47,7 +47,7 @@ Pin a version tag in production; `latest` follows `main`. Pull requests build th
 ## Behavior
 
 - Streams the origin response directly; never buffers the full file.
-- Responses capped at 50 MB (images) / 2 GiB streamed (video). A response that hits the cap or loses its origin partway is aborted, so a partial file never looks complete.
+- Responses capped at 50 MB (images) / 2 GiB streamed (video). A response that hits the cap or loses its origin partway is aborted, so a partial file never looks complete. An image fetch may take at most 60 seconds in total.
 - Only `http`/`https` URLs accepted.
 - Origin status code is passed through; origin timeout → 504, other origin failures → 502.
 - CORS: `Access-Control-Allow-Origin: *` on all responses.
@@ -73,7 +73,7 @@ Pin a version tag in production; `latest` follows `main`. Pull requests build th
 - **Rate limiting**: 20 requests/second per client (burst 40). Returns 429 when exceeded. A client is one IPv4 address or one IPv6 /64. `/health` is exempt. Behind a reverse proxy, set `TRUSTED_PROXY_HOPS` to the number of proxies in front of the server so buckets are keyed on the real client instead of collapsing into one. `X-Forwarded-For` is ignored unless that count is set, since clients can forge it.
 - **Content-Type enforcement**: Non-image content types from the origin on `/image` are replaced with `image/jpeg`; non-video types on `/video` are replaced with `video/mp4`. The family check is case-insensitive, as MIME types are.
 - **Load shedding**: at most 256 concurrent image fetches and 64 concurrent video streams (503 with `Retry-After` beyond that), in *separate* pools — long-lived video streams cannot starve image requests and vice versa. 64 connections per origin host in each pool, and a 100,000-entry ceiling on the rate-limiter table. `/health` stays outside the concurrency limits.
-- **Long-stream guards (video)**: a stream may run for hours, so the server's absolute 60s write timeout is replaced for video with a sliding per-write deadline — a client that stops reading stalls a write and is disconnected, freeing its slot. Symmetrically, if the origin produces no byte for 60s the fetch is cancelled, so a trickling origin cannot hold a stream slot indefinitely.
+- **Long-stream guards (video)**: a stream may run for hours, so the server's absolute 60s write timeout is replaced for video with a sliding per-write deadline — a client that stops reading stalls a write and is disconnected, freeing its slot. Symmetrically, if the origin delivers less than 64 KiB in 60s the fetch is cancelled, so a trickling origin cannot hold a stream slot indefinitely.
 - **Header passthrough is allowlisted**: on `/video` only `Content-Range`, `Accept-Ranges`, `ETag`, and `Last-Modified` are forwarded from the origin. Nothing else crosses, and the rest of the origin's headers are dropped as before.
 - **CORS for players**: preflight permits the `Range`/`If-Range` request headers, and `Content-Length`, `Content-Range`, `Accept-Ranges`, `ETag`, and `Last-Modified` are exposed to cross-origin JavaScript — fetch-based players (media elements don't preflight, but `fetch` does) can seek from any origin.
 - **Error sanitization**: Internal error details are logged server-side only; generic status text is returned to clients.
