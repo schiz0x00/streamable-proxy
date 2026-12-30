@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -742,6 +743,63 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
+	}
+}
+
+func TestStalledImageIsCutOff(t *testing.T) {
+	old := imageFetchTimeout
+	imageFetchTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { imageFetchTimeout = old })
+	origin := stallingOrigin(t, "image/png")
+	proxy := httptest.NewServer(newHandler())
+	defer proxy.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(proxy.URL + "/image?url=" + url.QueryEscape(origin.URL+"/stall"))
+	if err == nil {
+		_, err = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+	var netErr net.Error
+	if err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+		t.Errorf("err = %v, want the proxy to drop the connection", err)
+	}
+	waitFor(t, "the image slot to be freed", func() bool { return len(inFlight) == 0 })
+}
+
+type slowReader struct {
+	chunk int
+	every time.Duration
+}
+
+func (s slowReader) Read(p []byte) (int, error) {
+	time.Sleep(s.every)
+	return min(s.chunk, len(p)), nil
+}
+func (slowReader) Close() error { return nil }
+
+func TestVideoOriginMustMakeProgress(t *testing.T) {
+	for _, tt := range []struct {
+		label     string
+		src       slowReader
+		cancelled bool
+	}{
+		{"one byte every 30s", slowReader{1, 30 * time.Second}, true},
+		{"16 KiB every second", slowReader{16 << 10, time.Second}, false},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			body := newIdleTimeoutReadCloser(tt.src, cancel, videoOriginIdleTimeout)
+			defer body.Close()
+			buf := make([]byte, 32<<10)
+			for start := time.Now(); time.Since(start) < 10*time.Minute && ctx.Err() == nil; {
+				body.Read(buf)
+			}
+			if got := ctx.Err() != nil; got != tt.cancelled {
+				t.Errorf("%s: cancelled=%v, want %v", tt.label, got, tt.cancelled)
+			}
+		})
 	}
 }
 

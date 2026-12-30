@@ -56,11 +56,13 @@ const (
 
 	// Video streams legitimately run far longer than the server's absolute
 	// 60s WriteTimeout, so that deadline is replaced per write (see
-	// writeDeadlineWriter) and the origin side gets an idle timeout: if no
-	// byte arrives from the origin for this long, the fetch is cancelled
-	// instead of holding a stream slot forever on a trickling origin.
+	// writeDeadlineWriter) and the origin side must keep making progress: if
+	// fewer than videoMinProgress bytes arrive within the timeout, the fetch is
+	// cancelled. Counting bytes rather than reads matters, because an origin
+	// sending one byte a minute would otherwise hold a stream slot forever.
 	videoWriteTimeout      = 60 * time.Second
 	videoOriginIdleTimeout = 60 * time.Second
+	videoMinProgress       = 64 << 10
 
 	// maxConnsPerHost caps connections to one origin host. The idle pool is
 	// the same size: a smaller one closes the surplus after every burst, and
@@ -72,6 +74,11 @@ const (
 	resolvedHostTTL  = 30 * time.Second
 	maxResolvedHosts = 10_000
 )
+
+// imageFetchTimeout bounds a whole image fetch, body included. The server's
+// WriteTimeout does not: it only fails writes, and an origin that stalls after
+// its headers never causes one. A variable so tests can shorten it.
+var imageFetchTimeout = 60 * time.Second
 
 var inFlight = make(chan struct{}, maxInFlight)
 
@@ -764,14 +771,18 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 		return
 	}
 
-	// Video fetches get a cancellable context so the origin idle timeout
-	// can abort a trickling stream (see idleTimeoutReadCloser).
-	reqCtx := r.Context()
-	var cancel context.CancelFunc
+	// Images get a deadline for the whole fetch. Videos may run for hours, so
+	// they are cancelled for lack of progress instead (see idleTimeoutReadCloser).
+	var (
+		reqCtx context.Context
+		cancel context.CancelFunc
+	)
 	if kind.isVideo {
-		reqCtx, cancel = context.WithCancel(reqCtx)
-		defer cancel()
+		reqCtx, cancel = context.WithCancel(r.Context())
+	} else {
+		reqCtx, cancel = context.WithTimeout(r.Context(), imageFetchTimeout)
 	}
+	defer cancel()
 
 	// #nosec G704 -- fetching a caller-supplied URL is what this service does.
 	// The target has already passed hostAllowed and isBlockedHost, and the
@@ -998,14 +1009,15 @@ func validIfRange(v string) bool {
 	return true
 }
 
-// idleTimeoutReadCloser cancels the origin request if no byte is read for
-// the timeout, so a trickling or stalled origin cannot hold a video stream
-// slot (and its connection) indefinitely. Close only stops the timer; the
+// idleTimeoutReadCloser cancels the origin request unless at least
+// videoMinProgress bytes are read per timeout, so a trickling or stalled origin
+// cannot hold a video stream slot (and its connection) indefinitely. Close only stops the timer; the
 // underlying body is closed by the caller's deferred resp.Body.Close.
 type idleTimeoutReadCloser struct {
 	rc      io.ReadCloser
 	timer   *time.Timer
 	timeout time.Duration
+	pending int // bytes read since the timer was last reset
 }
 
 func newIdleTimeoutReadCloser(rc io.ReadCloser, cancel context.CancelFunc, timeout time.Duration) *idleTimeoutReadCloser {
@@ -1014,7 +1026,8 @@ func newIdleTimeoutReadCloser(rc io.ReadCloser, cancel context.CancelFunc, timeo
 
 func (b *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 	n, err := b.rc.Read(p)
-	if n > 0 {
+	if b.pending += n; b.pending >= videoMinProgress {
+		b.pending = 0
 		b.timer.Reset(b.timeout)
 	}
 	return n, err
