@@ -35,6 +35,14 @@ const (
 	// distributed caller could otherwise open unlimited upstream connections.
 	maxInFlight = 256
 
+	// maxImagesPerClient and maxVideosPerClient bound how much of each pool one
+	// client can hold. The rate limit alone does not: slow fetches pile up until
+	// a single address owns every slot. The image cap equals the rate-limit burst
+	// and stays below maxConnsPerHost, so one client cannot hold every connection
+	// to an origin either.
+	maxImagesPerClient = 40
+	maxVideosPerClient = 16
+
 	// maxTrackedClients bounds the rate-limiter table. Entries are only pruned
 	// periodically, so without a cap a flood of unique source addresses grows
 	// the map without limit.
@@ -601,12 +609,40 @@ func rateLimitMiddleware(next http.Handler, rl *rateLimiter) http.Handler {
 	})
 }
 
+// perClientLimit caps how many requests one client may have in progress in next.
+// Entries are removed at zero, so the map never outgrows the open requests.
+func perClientLimit(limit int, next http.HandlerFunc) http.Handler {
+	var mu sync.Mutex
+	active := make(map[string]int)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := clientIP(r)
+		mu.Lock()
+		if active[key] >= limit {
+			mu.Unlock()
+			writeCORS(w)
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+			return
+		}
+		active[key]++
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if active[key]--; active[key] == 0 {
+				delete(active, key)
+			}
+		}()
+		next(w, r)
+	})
+}
+
 // newHandler builds the routes. /health sits outside the rate limiter so that a
 // flood cannot fail the health check and get a working instance restarted.
 func newHandler() http.Handler {
 	proxied := http.NewServeMux()
-	proxied.HandleFunc("GET /image", proxyHandler)
-	proxied.HandleFunc("GET /video", videoHandler)
+	proxied.Handle("GET /image", perClientLimit(maxImagesPerClient, proxyHandler))
+	proxied.Handle("GET /video", perClientLimit(maxVideosPerClient, videoHandler))
 	proxied.HandleFunc("OPTIONS /image", optionsHandler)
 	proxied.HandleFunc("OPTIONS /video", optionsHandler)
 
