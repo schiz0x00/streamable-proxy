@@ -77,7 +77,7 @@ Pin a version tag in production; `latest` follows `main`. Pull requests build th
 - **Header passthrough is allowlisted**: on `/video` only `Content-Range`, `Accept-Ranges`, `ETag`, and `Last-Modified` are forwarded from the origin. Nothing else crosses, and the rest of the origin's headers are dropped as before.
 - **CORS for players**: preflight permits the `Range`/`If-Range` request headers, and `Content-Length`, `Content-Range`, `Accept-Ranges`, `ETag`, and `Last-Modified` are exposed to cross-origin JavaScript — fetch-based players (media elements don't preflight, but `fetch` does) can seek from any origin.
 - **Error sanitization**: Internal error details are logged server-side only; generic status text is returned to clients.
-- **Log redaction**: Query parameters are stripped from URLs before logging.
+- **Log redaction**: Query parameters and credentials are stripped from URLs before logging, including in error messages.
 - **Security headers**: `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and `Referrer-Policy: no-referrer` on every response, including `/health` and errors. The CSP matters for `image/svg+xml`, which passes the content-type check but can run script when opened directly.
 - **Server hardening**: Write timeout (60s; sliding per-write for video, above), header read timeout (5s), max header size (16 KB).
 
