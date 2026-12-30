@@ -411,45 +411,56 @@ func normalizeOriginURL(u *url.URL) {
 	}
 }
 
-// No Client.Timeout: it would cap the total body transfer and truncate slow
-// streams. Headers are bounded below; the request context handles the rest.
-var originClient = &http.Client{
-	Transport: &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout: 10 * time.Second,
-			Control: ssrfControl,
-		}).DialContext,
-		// Resume TLS sessions, so a reconnect skips the certificate exchange.
-		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS12, // Go's client default
-			ClientSessionCache: tls.NewLRUClientSessionCache(256),
+// Images and videos use separate clients because maxConnsPerHost is counted per
+// transport: sharing one lets long-lived streams from a host take all of its
+// connections and leave images from the same host waiting.
+var (
+	originClient      = newOriginClient(maxInFlight)
+	videoOriginClient = newOriginClient(maxVideoInFlight)
+)
+
+// newOriginClient sets no Client.Timeout: it would cap the total body transfer
+// and truncate slow streams. Headers are bounded below; the request context
+// handles the rest.
+func newOriginClient(maxIdle int) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout: 10 * time.Second,
+				Control: ssrfControl,
+			}).DialContext,
+			// Resume TLS sessions, so a reconnect skips the certificate exchange.
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS12, // Go's client default
+				ClientSessionCache: tls.NewLRUClientSessionCache(256),
+			},
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
+			IdleConnTimeout:       60 * time.Second,
+			MaxConnsPerHost:       maxConnsPerHost,
+			MaxIdleConns:          maxIdle,
+			MaxIdleConnsPerHost:   maxConnsPerHost,
 		},
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second,
-		IdleConnTimeout:       60 * time.Second,
-		MaxConnsPerHost:       maxConnsPerHost,
-		MaxIdleConns:          maxInFlight + maxVideoInFlight,
-		MaxIdleConnsPerHost:   maxConnsPerHost,
-	},
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		// Limit to 5 redirects (Go default is 10).
-		if len(via) >= 5 {
-			return errors.New("too many redirects")
-		}
-		// Validate the redirect target — same rules as the original request,
-		// or a redirect would walk straight out of the allowlist.
-		if blocked, _ := isBlockedHost(req.URL.Host); blocked {
-			return errors.New("redirect target blocked by SSRF policy")
-		}
-		if !hostAllowed(req.URL.Host) {
-			return errors.New("redirect target not in ALLOWED_HOSTS")
-		}
-		// Only follow http/https redirects.
-		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-			return errors.New("redirect to non-http(s) target not allowed")
-		}
-		return nil
-	},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			// Limit to 5 redirects (Go default is 10).
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			// Validate the redirect target — same rules as the original request,
+			// or a redirect would walk straight out of the allowlist.
+			if blocked, _ := isBlockedHost(req.URL.Host); blocked {
+				return errors.New("redirect target blocked by SSRF policy")
+			}
+			if !hostAllowed(req.URL.Host) {
+				return errors.New("redirect target not in ALLOWED_HOSTS")
+			}
+			// Only follow http/https redirects.
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return errors.New("redirect to non-http(s) target not allowed")
+			}
+			return nil
+		},
+	}
 }
 
 // ── Rate limiter ────────────────────────────────────────────────────
@@ -605,14 +616,15 @@ func optionsHandler(w http.ResponseWriter, _ *http.Request) {
 
 // mediaKind parameterizes serveProxy for the two endpoints. Everything
 // security-relevant — allowlist, SSRF, redirects — is shared; only the
-// content-type family, size cap, concurrency pool, and (for video) Range
-// handling differ.
+// content-type family, size cap, concurrency pool, origin connections, and (for
+// video) Range handling differ.
 type mediaKind struct {
 	name               string
 	defaultContentType string
 	contentTypePrefix  string
 	maxBytes           int64
 	semaphore          chan struct{}
+	client             *http.Client
 	isVideo            bool
 }
 
@@ -623,6 +635,7 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 		contentTypePrefix:  "image/",
 		maxBytes:           maxResponseBytes,
 		semaphore:          inFlight,
+		client:             originClient,
 	})
 }
 
@@ -633,6 +646,7 @@ func videoHandler(w http.ResponseWriter, r *http.Request) {
 		contentTypePrefix:  "video/",
 		maxBytes:           maxVideoResponseBytes,
 		semaphore:          videoInFlight,
+		client:             videoOriginClient,
 		isVideo:            true,
 	})
 }
@@ -746,9 +760,9 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 		}
 	}
 
-	// #nosec G704 -- see above; originClient pins the SSRF check to the dial.
+	// #nosec G704 -- see above; the client pins the SSRF check to the dial.
 	// codeql[go/request-forgery] -- fetching caller-supplied URLs is what this service does; hostAllowed and the ssrfControl dial check bound the target.
-	resp, err := originClient.Do(originReq)
+	resp, err := kind.client.Do(originReq)
 	if err != nil {
 		status := http.StatusBadGateway
 		var netErr net.Error

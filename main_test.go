@@ -714,6 +714,61 @@ func TestVideoOptionsCORS(t *testing.T) {
 
 // ── Audit regressions ───────────────────────────────────────────────
 
+// stallingOrigin sends headers and one byte, then nothing until released.
+func stallingOrigin(t *testing.T, contentType string) *httptest.Server {
+	t.Helper()
+	release := make(chan struct{})
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ok" {
+			w.Header().Set("Content-Type", "image/png")
+			w.Write([]byte("ok"))
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Write([]byte("x"))
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(release); origin.Close() })
+	return origin
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func TestVideoDoesNotStarveImagesOnSameHost(t *testing.T) {
+	origin := stallingOrigin(t, "video/mp4")
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	for range maxConnsPerHost {
+		wg.Go(func() {
+			defer func() { _ = recover() }() // the handler aborts when cancelled
+			r := httptest.NewRequestWithContext(ctx, "GET", "/video?url="+url.QueryEscape(origin.URL+"/stall"), nil)
+			videoHandler(httptest.NewRecorder(), r)
+		})
+	}
+	defer wg.Wait()
+	defer cancel()
+	waitFor(t, "the video pool to fill", func() bool { return len(videoInFlight) == maxVideoInFlight })
+
+	imgCtx, imgCancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer imgCancel()
+	w := httptest.NewRecorder()
+	proxyHandler(w, httptest.NewRequestWithContext(imgCtx, "GET", "/image?url="+url.QueryEscape(origin.URL+"/ok"), nil))
+	if w.Code != http.StatusOK {
+		t.Errorf("image from a host with %d open videos: got %d, want 200", maxConnsPerHost, w.Code)
+	}
+}
+
 func TestLogsHoldNoSecrets(t *testing.T) {
 	for _, u := range []string{
 		"https://user:SECRET@cdn.example/a.png",
