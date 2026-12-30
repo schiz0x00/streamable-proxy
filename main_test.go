@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -706,5 +709,33 @@ func TestVideoOptionsCORS(t *testing.T) {
 	}
 	if got := w.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Range") {
 		t.Errorf("preflight does not allow Range header: %q", got)
+	}
+}
+
+// ── Audit regressions ───────────────────────────────────────────────
+
+func TestLogsHoldNoSecrets(t *testing.T) {
+	for _, u := range []string{
+		"https://user:SECRET@cdn.example/a.png",
+		"https://cdn.example/a.png?sig=SECRET;x=1", // Query() drops this pair
+		"https://cdn.example/%zz?sig=SECRET",       // unparseable
+	} {
+		if got := redactURL(u); strings.Contains(got, "SECRET") {
+			t.Errorf("redactURL(%q) = %q", u, got)
+		}
+	}
+
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "http://bad host/?sig=SECRET")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer origin.Close()
+	doReq(t, "/image?url="+url.QueryEscape("http://u:SECRET@127.0.0.1:1/a.png?sig=SECRET"))
+	doReq(t, "/image?url="+url.QueryEscape(origin.URL))
+	if got := logs.String(); strings.Contains(got, "SECRET") || strings.Count(got, "Failed to fetch") != 2 {
+		t.Errorf("want two redacted failures, got:\n%s", got)
 	}
 }

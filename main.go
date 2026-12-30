@@ -75,12 +75,10 @@ var inFlight = make(chan struct{}, maxInFlight)
 
 var videoInFlight = make(chan struct{}, maxVideoInFlight)
 
-// redactURL strips query parameters from a URL for safe logging, keeping the
-// scheme, host, and path visible. Control characters are removed from whatever
-// it returns: the input is caller-supplied, and a bare newline in it would let
-// the caller forge log lines. url.ParseRequestURI already rejects such input on
-// the request path, so this is defence in depth for the error branch below,
-// which returns the string unparsed.
+// redactURL strips credentials and query parameters from a URL for safe
+// logging, keeping the scheme, host, and path visible. Control characters are
+// removed first: the input is caller-supplied, and a bare newline in it would
+// let the caller forge log lines.
 func redactURL(rawURL string) string {
 	clean := strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
@@ -90,11 +88,37 @@ func redactURL(rawURL string) string {
 	}, rawURL)
 
 	u, err := url.Parse(clean)
-	if err != nil || u.Query().Encode() == "" {
-		return clean
+	if err != nil {
+		return "(unparseable URL)"
 	}
-	u.RawQuery = "redacted"
+	if u.User != nil {
+		u.User = url.User("redacted")
+	}
+	// Test RawQuery, not Query(): the latter drops pairs it cannot parse, such
+	// as any containing a semicolon.
+	if u.RawQuery != "" {
+		u.RawQuery = "redacted"
+	}
 	return u.String()
+}
+
+// redactErr returns an error's text without the URL that net/http puts in it.
+// *url.Error carries the full URL, query string included; a malformed redirect
+// is quoted in plain text, so anything after a "?" is dropped too.
+// Quote the result when logging it: origins control parts of the text.
+func redactErr(err error) string {
+	for {
+		var ue *url.Error
+		if !errors.As(err, &ue) {
+			break
+		}
+		err = ue.Err
+	}
+	msg, _, found := strings.Cut(err.Error(), "?")
+	if found {
+		msg += "?redacted"
+	}
+	return msg
 }
 
 // hostOnly strips the port and any IPv6 brackets from a URL host. With no
@@ -703,7 +727,7 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 	// dialer re-checks the resolved IP in ssrfControl on every hop.
 	originReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, imageURL, nil)
 	if err != nil {
-		log.Printf("Failed to create origin request: %v", err)
+		log.Printf("Failed to create origin request: %s", strconv.Quote(redactErr(err)))
 		http.Error(w, "Failed to create origin request", http.StatusInternalServerError)
 		return
 	}
@@ -731,7 +755,8 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 			(errors.As(err, &netErr) && netErr.Timeout()) {
 			status = http.StatusGatewayTimeout
 		}
-		log.Printf("Failed to fetch %s from origin: %v", kind.name, err)
+		// #nosec G706 -- both values are redacted and stripped of control characters.
+		log.Printf("Failed to fetch %s from origin: url=%s error=%s", kind.name, redactURL(imageURL), strconv.Quote(redactErr(err)))
 		http.Error(w, http.StatusText(status), status)
 		return
 	}
@@ -813,7 +838,7 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 
 	written, err := io.Copy(copyDst, io.LimitReader(body, kind.maxBytes))
 	if err != nil {
-		log.Printf("Error streaming response body: %v", err)
+		log.Printf("Error streaming response body: %s", strconv.Quote(redactErr(err)))
 	}
 	// #nosec G706 -- redactURL strips control characters and the query string.
 	log.Printf("%s status=%d bytes=%d duration=%s", redactURL(imageURL), resp.StatusCode, written, time.Since(start))
