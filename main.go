@@ -615,6 +615,12 @@ func newHandler() http.Handler {
 }
 
 func main() {
+	if len(allowedHosts) == 0 {
+		if os.Getenv("ALLOWED_HOSTS") != "" {
+			log.Fatal("ALLOWED_HOSTS is set but contains no hostnames; refusing to start as an open relay")
+		}
+		log.Println("WARNING: ALLOWED_HOSTS is not set; any public host can be fetched through this proxy")
+	}
 
 	server := &http.Server{
 		Addr:              ":8080",
