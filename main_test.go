@@ -982,6 +982,26 @@ func TestSafeContentType(t *testing.T) {
 	}
 }
 
+func TestLoopDetection(t *testing.T) {
+	var marked atomic.Bool
+	origin := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		marked.Store(r.Header.Get(loopHeader) != "")
+	}))
+	defer origin.Close()
+	target := "/image?url=" + url.QueryEscape(origin.URL)
+	doReq(t, target)
+	if !marked.Load() {
+		t.Error("origin request does not carry the loop marker")
+	}
+	r := httptest.NewRequest("GET", target, nil)
+	r.Header.Set(loopHeader, "1")
+	w := httptest.NewRecorder()
+	proxyHandler(w, r)
+	if w.Code != http.StatusLoopDetected {
+		t.Errorf("got %d, want 508", w.Code)
+	}
+}
+
 func TestRoutesSetSecurityHeadersAndExemptHealth(t *testing.T) {
 	h := newHandler()
 	get := func(method, path string) *httptest.ResponseRecorder {

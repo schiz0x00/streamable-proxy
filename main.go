@@ -72,6 +72,10 @@ const (
 	videoOriginIdleTimeout = 60 * time.Second
 	videoMinProgress       = 64 << 10
 
+	// loopHeader marks origin requests, so a request that arrives carrying it
+	// came from this proxy: an origin redirected the fetch back here.
+	loopHeader = "X-Streamable-Proxy"
+
 	// maxConnsPerHost caps connections to one origin host. The idle pool is
 	// the same size: a smaller one closes the surplus after every burst, and
 	// each closed connection costs a new TCP and TLS handshake later.
@@ -735,6 +739,11 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 	writeCORS(w)
 	writeSecurityHeaders(w)
 
+	if r.Header.Get(loopHeader) != "" {
+		http.Error(w, http.StatusText(http.StatusLoopDetected), http.StatusLoopDetected)
+		return
+	}
+
 	imageURL := r.URL.Query().Get("url")
 	if imageURL == "" {
 		http.Error(w, "Missing 'url' query parameter", http.StatusBadRequest)
@@ -834,6 +843,7 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 			originReq.Header.Set(k, v)
 		}
 	}
+	originReq.Header.Set(loopHeader, "1")
 	if kind.isVideo {
 		if rangeHeader != "" {
 			originReq.Header.Set("Range", rangeHeader)
