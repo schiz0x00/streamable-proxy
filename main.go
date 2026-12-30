@@ -594,19 +594,31 @@ func rateLimitMiddleware(next http.Handler, rl *rateLimiter) http.Handler {
 	})
 }
 
-func main() {
-	rl := newRateLimiter(20, 40) // 20 req/s per IP, burst 40
+// newHandler builds the routes. /health sits outside the rate limiter so that a
+// flood cannot fail the health check and get a working instance restarted.
+func newHandler() http.Handler {
+	proxied := http.NewServeMux()
+	proxied.HandleFunc("GET /image", proxyHandler)
+	proxied.HandleFunc("GET /video", videoHandler)
+	proxied.HandleFunc("OPTIONS /image", optionsHandler)
+	proxied.HandleFunc("OPTIONS /video", optionsHandler)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", healthHandler)
-	mux.HandleFunc("GET /image", proxyHandler)
-	mux.HandleFunc("GET /video", videoHandler)
-	mux.HandleFunc("OPTIONS /image", optionsHandler)
-	mux.HandleFunc("OPTIONS /video", optionsHandler)
+	mux.Handle("/", rateLimitMiddleware(proxied, newRateLimiter(20, 40))) // 20 req/s per client, burst 40
+
+	// Set here so 404, 405, and 429 responses carry the headers too.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSecurityHeaders(w)
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func main() {
 
 	server := &http.Server{
 		Addr:              ":8080",
-		Handler:           rateLimitMiddleware(mux, rl),
+		Handler:           newHandler(),
 		ReadTimeout:       10 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      60 * time.Second, // upper bound; slow clients disconnected

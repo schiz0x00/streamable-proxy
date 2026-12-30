@@ -892,3 +892,31 @@ func TestSafeContentType(t *testing.T) {
 		}
 	}
 }
+
+func TestRoutesSetSecurityHeadersAndExemptHealth(t *testing.T) {
+	h := newHandler()
+	get := func(method, path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+		if w.Header().Get("Content-Security-Policy") == "" || w.Header().Get("Referrer-Policy") == "" {
+			t.Errorf("%s %s (%d): security headers missing", method, path, w.Code)
+		}
+		return w
+	}
+	if w := get("GET", "/nope"); w.Code != http.StatusNotFound {
+		t.Errorf("unknown path: got %d, want 404", w.Code)
+	}
+	if w := get("POST", "/image"); w.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST: got %d, want 405", w.Code)
+	}
+	limited := false
+	for range 100 {
+		limited = get("GET", "/image").Code == http.StatusTooManyRequests || limited
+	}
+	if !limited {
+		t.Error("rate limiter never triggered")
+	}
+	if w := get("GET", "/health"); w.Code != http.StatusOK {
+		t.Errorf("/health while rate limited: got %d, want 200", w.Code)
+	}
+}
