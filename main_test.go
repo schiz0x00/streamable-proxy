@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -496,6 +497,97 @@ func TestOriginConnectionsReusedAcrossBursts(t *testing.T) {
 	}
 	if n := conns.Load(); n != maxConnsPerHost {
 		t.Errorf("two bursts of %d opened %d connections, want them reused", maxConnsPerHost, n)
+	}
+}
+
+// ── Image caching ───────────────────────────────────────────────────
+
+func doImageReq(t *testing.T, method, target string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, target, nil)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	proxyHandler(w, req)
+	return w
+}
+
+// originCaching is one of each caching header, with Cache-Control on two lines.
+var originCaching = http.Header{
+	"Cache-Control": {"public, max-age=600", "no-transform"},
+	"Expires":       {"Thu, 22 Oct 2015 07:28:00 GMT"},
+	"Age":           {"42"},
+	"Etag":          {`"v1"`},
+	"Last-Modified": {"Wed, 21 Oct 2015 07:28:00 GMT"},
+}
+
+func setCaching(w http.ResponseWriter) {
+	for h, values := range originCaching {
+		w.Header()[h] = values
+	}
+}
+
+func checkCaching(t *testing.T, label string, got http.Header, forwarded bool) {
+	t.Helper()
+	for _, h := range cachingHeaders {
+		var want []string
+		if forwarded {
+			want = originCaching.Values(h)
+		}
+		if !slices.Equal(got.Values(h), want) {
+			t.Errorf("%s: %s = %q, want %q", label, h, got.Values(h), want)
+		}
+	}
+}
+
+func TestImageCachingHeadersPassedThrough(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		if r.URL.Path == "/cached" {
+			setCaching(w)
+		}
+		w.Write([]byte("png"))
+	}))
+	defer origin.Close()
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for path, forwarded := range map[string]bool{"/cached": true, "/plain": false} {
+			w := doImageReq(t, method, "/image?url="+url.QueryEscape(origin.URL+path), nil)
+			wantBody := "png"
+			if method == http.MethodHead {
+				wantBody = ""
+			}
+			if w.Code != http.StatusOK || w.Body.String() != wantBody {
+				t.Errorf("%s %s: got %d %q", method, path, w.Code, w.Body.String())
+			}
+			checkCaching(t, method+" "+path, w.Header(), forwarded)
+		}
+	}
+}
+
+// Only a successful image may be cached on the origin's terms.
+func TestImageCachingHeadersWithheldFromErrors(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setCaching(w)
+		if r.URL.Path == "/big" {
+			w.Header().Set("Content-Length", strconv.Itoa(maxResponseBytes+1))
+			return
+		}
+		status, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/"))
+		w.WriteHeader(status)
+	}))
+	defer origin.Close()
+
+	for path, want := range map[string]int{
+		"/203": 203, "/206": 206, "/403": 403, "/404": 404, "/500": 500,
+		"/big": http.StatusBadGateway,
+	} {
+		w := doReq(t, "/image?url="+url.QueryEscape(origin.URL+path))
+		if w.Code != want {
+			t.Errorf("%s: got %d, want %d", path, w.Code, want)
+		}
+		checkCaching(t, path, w.Header(), false)
 	}
 }
 

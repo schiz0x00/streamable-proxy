@@ -734,6 +734,20 @@ func videoHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// cachingHeaders are the origin headers /image passes on, so that browsers and
+// CDNs can cache the image. The proxy itself stores nothing.
+var cachingHeaders = []string{"Cache-Control", "Expires", "Age", "ETag", "Last-Modified"}
+
+// copyCachingHeaders copies every line of each header: keeping only the first
+// Cache-Control line could drop a "no-store" from the second.
+func copyCachingHeaders(dst, src http.Header) {
+	for _, h := range cachingHeaders {
+		for _, v := range src.Values(h) {
+			dst.Add(h, v)
+		}
+	}
+}
+
 func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 	start := time.Now()
 	writeCORS(w)
@@ -892,6 +906,10 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 			return
 		}
 		w.Header().Set("Content-Length", strconv.FormatInt(cl, 10))
+	}
+	// After the size check: http.Error would keep these headers on our own 502.
+	if !kind.isVideo && resp.StatusCode == http.StatusOK {
+		copyCachingHeaders(w.Header(), resp.Header)
 	}
 	if kind.isVideo {
 		// Seek/resume support: pass through exactly the headers a player
