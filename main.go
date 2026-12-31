@@ -813,7 +813,7 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 				return
 			}
 			rangeHeader = canon
-			if v := r.Header.Get("If-Range"); validIfRange(v) {
+			if v := r.Header.Get("If-Range"); validConditional(v) {
 				ifRangeHeader = v
 			}
 		}
@@ -865,6 +865,8 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 		if ifRangeHeader != "" {
 			originReq.Header.Set("If-Range", ifRangeHeader)
 		}
+	} else {
+		forwardConditionals(originReq.Header, r.Header)
 	}
 
 	// #nosec G704 -- see above; the client pins the SSRF check to the dial.
@@ -889,6 +891,16 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 	if resp.StatusCode < http.StatusOK {
 		log.Println("Origin sent an invalid final status")
 		http.Error(w, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
+		return
+	}
+
+	// The client's copy of the image is still current. Return before the size
+	// check: a 304 may carry the full image's Content-Length.
+	if !kind.isVideo && resp.StatusCode == http.StatusNotModified {
+		copyCachingHeaders(w.Header(), resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		// #nosec G706 -- redactURL strips control characters and the query string.
+		log.Printf("%s status=%d bytes=%d duration=%s", redactURL(imageURL), resp.StatusCode, 0, time.Since(start))
 		return
 	}
 
@@ -1057,11 +1069,27 @@ func parseRangeHeader(v string) (string, bool) {
 	}
 }
 
-// validIfRange accepts an If-Range value worth forwarding alongside a
-// validated Range: an ETag or HTTP date of sane length with no control
-// characters. Anything else is dropped silently rather than failing the
-// request — If-Range is an optimization, not a requirement.
-func validIfRange(v string) bool {
+// forwardConditionals copies the client's revalidation headers to the origin
+// request. If-None-Match takes precedence over If-Modified-Since, so when it is
+// dropped the date is dropped too: on its own it could earn a 304 for an image
+// that has changed.
+func forwardConditionals(origin, client http.Header) {
+	if etags := client.Values("If-None-Match"); len(etags) > 0 {
+		if !validConditional(etags[0]) {
+			return
+		}
+		origin.Set("If-None-Match", etags[0])
+	}
+	if v := client.Get("If-Modified-Since"); validConditional(v) {
+		origin.Set("If-Modified-Since", v)
+	}
+}
+
+// validConditional accepts a conditional request value (If-Range, If-None-Match,
+// or If-Modified-Since) worth forwarding: ETags or an HTTP date of sane length
+// with no control characters. Anything else is dropped silently rather than
+// failing the request — conditionals are an optimization, not a requirement.
+func validConditional(v string) bool {
 	if v == "" || len(v) > 256 {
 		return false
 	}
