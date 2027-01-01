@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -499,6 +501,221 @@ func TestOriginConnectionsReusedAcrossBursts(t *testing.T) {
 	}
 }
 
+// ── Image caching ───────────────────────────────────────────────────
+
+func doImageReq(t *testing.T, method, target string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, target, nil)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	proxyHandler(w, req)
+	return w
+}
+
+// originCaching is one of each caching header, with Cache-Control on two lines.
+var originCaching = http.Header{
+	"Cache-Control": {"public, max-age=600", "no-transform"},
+	"Expires":       {"Thu, 22 Oct 2015 07:28:00 GMT"},
+	"Age":           {"42"},
+	"Etag":          {`"v1"`},
+	"Last-Modified": {"Wed, 21 Oct 2015 07:28:00 GMT"},
+}
+
+func setCaching(w http.ResponseWriter) {
+	for h, values := range originCaching {
+		w.Header()[h] = values
+	}
+}
+
+func checkCaching(t *testing.T, label string, got http.Header, forwarded bool) {
+	t.Helper()
+	for _, h := range cachingHeaders {
+		var want []string
+		if forwarded {
+			want = originCaching.Values(h)
+		}
+		if !slices.Equal(got.Values(h), want) {
+			t.Errorf("%s: %s = %q, want %q", label, h, got.Values(h), want)
+		}
+	}
+}
+
+func TestImageCachingHeadersPassedThrough(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		if r.URL.Path == "/cached" {
+			setCaching(w)
+		}
+		w.Write([]byte("png"))
+	}))
+	defer origin.Close()
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for path, forwarded := range map[string]bool{"/cached": true, "/plain": false} {
+			w := doImageReq(t, method, "/image?url="+url.QueryEscape(origin.URL+path), nil)
+			wantBody := "png"
+			if method == http.MethodHead {
+				wantBody = ""
+			}
+			if w.Code != http.StatusOK || w.Body.String() != wantBody {
+				t.Errorf("%s %s: got %d %q", method, path, w.Code, w.Body.String())
+			}
+			checkCaching(t, method+" "+path, w.Header(), forwarded)
+		}
+	}
+}
+
+// Only a successful image may be cached on the origin's terms.
+func TestImageCachingHeadersWithheldFromErrors(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setCaching(w)
+		if r.URL.Path == "/big" {
+			w.Header().Set("Content-Length", strconv.Itoa(maxResponseBytes+1))
+			return
+		}
+		status, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/"))
+		w.WriteHeader(status)
+	}))
+	defer origin.Close()
+
+	for path, want := range map[string]int{
+		"/203": 203, "/206": 206, "/403": 403, "/404": 404, "/500": 500,
+		"/big": http.StatusBadGateway,
+	} {
+		w := doReq(t, "/image?url="+url.QueryEscape(origin.URL+path))
+		if w.Code != want {
+			t.Errorf("%s: got %d, want %d", path, w.Code, want)
+		}
+		checkCaching(t, path, w.Header(), false)
+	}
+}
+
+// The origin decides whether the client's copy is current, also when it sits
+// behind a redirect, and its 304 reaches the client without a body.
+func TestImageRevalidation(t *testing.T) {
+	const since = "Wed, 21 Oct 2015 07:28:00 GMT"
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/moved" {
+			http.Redirect(w, r, "/a.png", http.StatusFound)
+			return
+		}
+		if got := r.Header.Get("If-Modified-Since"); got != since {
+			t.Errorf("origin If-Modified-Since = %q, want %q", got, since)
+		}
+		setCaching(w)
+		w.Header().Set("Content-Type", "image/png")
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Write([]byte("png"))
+	}))
+	defer origin.Close()
+
+	// The redirect policy refuses loopback targets, so lift it for this test.
+	oldPolicy := originClient.CheckRedirect
+	originClient.CheckRedirect = nil
+	t.Cleanup(func() { originClient.CheckRedirect = oldPolicy })
+
+	for _, tt := range []struct {
+		method, path, etag, body string
+		status                   int
+	}{
+		{http.MethodGet, "/a.png", `"v1"`, "", http.StatusNotModified},
+		{http.MethodHead, "/a.png", `"v1"`, "", http.StatusNotModified},
+		{http.MethodGet, "/moved", `"v1"`, "", http.StatusNotModified},
+		{http.MethodGet, "/a.png", `"old"`, "png", http.StatusOK},
+	} {
+		label := tt.method + " " + tt.path + " " + tt.etag
+		w := doImageReq(t, tt.method, "/image?url="+url.QueryEscape(origin.URL+tt.path),
+			map[string]string{"If-None-Match": tt.etag, "If-Modified-Since": since})
+		if w.Code != tt.status || w.Body.String() != tt.body {
+			t.Errorf("%s: got %d %q, want %d %q", label, w.Code, w.Body.String(), tt.status, tt.body)
+		}
+		checkCaching(t, label, w.Header(), true)
+		if tt.status == http.StatusNotModified {
+			checkBare304(t, label, w.Header())
+		}
+	}
+}
+
+// checkBare304 checks that a 304 describes no body but keeps the usual headers.
+func checkBare304(t *testing.T, label string, h http.Header) {
+	t.Helper()
+	for _, name := range []string{"Content-Type", "Content-Length"} {
+		if v, ok := h[name]; ok {
+			t.Errorf("%s: unexpected %s %q", label, name, v)
+		}
+	}
+	for _, name := range []string{"Access-Control-Allow-Origin", "Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy"} {
+		if h.Get(name) == "" {
+			t.Errorf("%s: %s missing", label, name)
+		}
+	}
+}
+
+// A 304 may state the length of the image it stands for. Go's server strips
+// that header, so the response is written by hand.
+func TestImageNotModifiedAboveSizeCap(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		fmt.Fprintf(buf, "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", maxResponseBytes+1)
+		buf.Flush()
+	}))
+	defer origin.Close()
+
+	w := doImageReq(t, http.MethodGet, "/image?url="+url.QueryEscape(origin.URL), map[string]string{"If-None-Match": `"v1"`})
+	if w.Code != http.StatusNotModified || w.Body.Len() != 0 || w.Header().Get("ETag") != `"v1"` {
+		t.Errorf("got %d %q ETag=%q, want an empty 304", w.Code, w.Body.String(), w.Header().Get("ETag"))
+	}
+	checkBare304(t, "over the cap", w.Header())
+}
+
+func TestImageBadConditionalsDropped(t *testing.T) {
+	var got http.Header
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "image/png")
+		w.Write([]byte("png"))
+	}))
+	defer origin.Close()
+
+	const etag, date = `"v1"`, "Wed, 21 Oct 2015 07:28:00 GMT"
+	long := strings.Repeat("x", 257)
+	for _, tt := range []struct {
+		label     string
+		send      map[string]string
+		wantETag  string
+		wantSince string
+	}{
+		{"long ETag", map[string]string{"If-None-Match": long}, "", ""},
+		{"control character in ETag", map[string]string{"If-None-Match": "a\nb"}, "", ""},
+		{"long date", map[string]string{"If-Modified-Since": long}, "", ""},
+		{"control character in date", map[string]string{"If-Modified-Since": "a\x7fb"}, "", ""},
+		{"bad ETag, good date", map[string]string{"If-None-Match": long, "If-Modified-Since": date}, "", ""},
+		{"empty ETag, good date", map[string]string{"If-None-Match": "", "If-Modified-Since": date}, "", ""},
+		{"good ETag, bad date", map[string]string{"If-None-Match": etag, "If-Modified-Since": long}, etag, ""},
+		{"date alone", map[string]string{"If-Modified-Since": date}, "", date},
+	} {
+		got = nil
+		w := doImageReq(t, http.MethodGet, "/image?url="+url.QueryEscape(origin.URL), tt.send)
+		if w.Code != http.StatusOK || w.Body.String() != "png" {
+			t.Errorf("%s: got %d %q, want a normal fetch", tt.label, w.Code, w.Body.String())
+		}
+		if got.Get("If-None-Match") != tt.wantETag || got.Get("If-Modified-Since") != tt.wantSince {
+			t.Errorf("%s: origin got If-None-Match=%q If-Modified-Since=%q", tt.label,
+				got.Get("If-None-Match"), got.Get("If-Modified-Since"))
+		}
+	}
+}
+
 // ── Video ───────────────────────────────────────────────────────────
 
 func doVideoReq(t *testing.T, method, target string, headers map[string]string) *httptest.ResponseRecorder {
@@ -510,6 +727,40 @@ func doVideoReq(t *testing.T, method, target string, headers map[string]string) 
 	w := httptest.NewRecorder()
 	videoHandler(w, req)
 	return w
+}
+
+// Revalidation and cache lifetimes are for /image only.
+func TestVideoDoesNotCacheLikeImages(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, h := range []string{"If-None-Match", "If-Modified-Since", "Cache-Control"} {
+			if v := r.Header.Get(h); v != "" {
+				t.Errorf("origin received %s %q", h, v)
+			}
+		}
+		setCaching(w)
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Write([]byte("data"))
+	}))
+	defer origin.Close()
+
+	w := doVideoReq(t, http.MethodGet, "/video?url="+url.QueryEscape(origin.URL), map[string]string{
+		"If-None-Match":     `"v1"`,
+		"If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT",
+		"Cache-Control":     "no-cache",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("got %d, want 200", w.Code)
+	}
+	for _, h := range []string{"Cache-Control", "Expires", "Age"} {
+		if v := w.Header().Get(h); v != "" {
+			t.Errorf("%s = %q, want none", h, v)
+		}
+	}
+	for _, h := range []string{"ETag", "Last-Modified"} {
+		if got, want := w.Header().Get(h), originCaching.Get(h); got != want {
+			t.Errorf("%s = %q, want %q", h, got, want)
+		}
+	}
 }
 
 func TestParseRangeHeader(t *testing.T) {
@@ -539,13 +790,13 @@ func TestParseRangeHeader(t *testing.T) {
 	}
 }
 
-func TestValidIfRange(t *testing.T) {
-	if !validIfRange(`"abc123"`) || !validIfRange("Wed, 21 Oct 2015 07:28:00 GMT") {
+func TestValidConditional(t *testing.T) {
+	if !validConditional(`"abc123"`) || !validConditional("Wed, 21 Oct 2015 07:28:00 GMT") {
 		t.Error("legitimate ETag/date rejected")
 	}
 	for _, bad := range []string{"", "a\nb", strings.Repeat("x", 257)} {
-		if validIfRange(bad) {
-			t.Errorf("validIfRange(%q) = true; want false", bad)
+		if validConditional(bad) {
+			t.Errorf("validConditional(%q) = true; want false", bad)
 		}
 	}
 }
